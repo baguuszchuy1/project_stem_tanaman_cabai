@@ -9,7 +9,7 @@
     />
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#176b3a" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#10251a" />
-    <title>Tumbuh — Smart Irrigation</title>
+    <title>Smart Irrigation</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8C%B1%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./style.css" />
     <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
@@ -85,7 +85,7 @@
             >
               <div id="soil-progress-bar" class="progress-fill"></div>
             </div>
-            <div class="threshold-labels"><span>Pompa ON ≤45%</span><span>OFF ≥65%</span></div>
+            <div class="threshold-labels"><span>Pompa ON ≤30%</span><span>OFF ≥55%</span></div>
             <p class="sensor-footnote">Nilai mentah ADC: <strong id="soil-raw">—</strong></p>
           </article>
 
@@ -142,7 +142,7 @@
             <canvas id="history-chart" aria-label="Grafik riwayat kelembapan tanah, suhu, dan kelembapan udara" role="img"></canvas>
             <p id="chart-message" class="chart-message">Memuat riwayat…</p>
           </div>
-          <p class="chart-caption">Maksimal 200 catatan, disimpan ESP32 setiap 1 menit. Bagian garis yang terputus menandakan data tidak tersedia.</p>
+          <p class="chart-caption">Maksimal 200 catatan, direkam otomatis setiap 10 detik saat ESP32 aktif. Bagian garis yang terputus menandakan data tidak tersedia.</p>
         </section>
 
         <section id="control-section" class="card control-card" aria-labelledby="control-title">

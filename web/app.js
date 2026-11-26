@@ -1,6 +1,26 @@
 import { appConfig, firebaseConfig, isFirebaseConfigured } from "./config.js";
 
 const FIREBASE_VERSION = "10.14.1";
+const MQTT_WS_URL = "wss://broker.emqx.io:8084/mqtt";
+const TOPIC_DEVICE = "aguscuy/irrigation/device";
+const TOPIC_CONTROL = "aguscuy/irrigation/control";
+const HISTORY_STORAGE_KEY = "aguscuy_irrigation_history";
+
+function loadLocalHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
+    if (Array.isArray(saved)) state.history = saved;
+  } catch {
+    state.history = [];
+  }
+}
+
+function saveLocalHistory() {
+  try {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(state.history));
+  } catch {}
+}
+
 const $ = (id) => document.getElementById(id);
 const elements = {
   authDialog: $("auth-dialog"),
@@ -30,7 +50,8 @@ const state = {
   auth: null,
   chart: null,
   control: { mode: "auto", pumpCommand: "off" },
-  controlUnsubscribe: null,
+  controlLoaded: false,
+  lastCommandSentMs: 0,
   db: null,
   demo: false,
   demoControl: { mode: "auto", pumpCommand: "off" },
@@ -39,8 +60,9 @@ const state = {
   device: null,
   firebase: null,
   history: [],
-  monitoringStarted: false,
-  monitoringUnsubscribers: [],
+  lastHistorySavedMs: 0,
+  mqttClient: null,
+  mqttConnected: false,
   pendingCommand: false,
   range: 60,
   user: null,
@@ -95,19 +117,26 @@ function renderDevice() {
   const rssi = finiteNumber(device?.wifiRssi);
   const pump = device?.pump === true;
 
+  if (!state.controlLoaded && device) {
+    state.control.mode = device.mode === "manual" ? "manual" : "auto";
+    state.control.pumpCommand = pump ? "on" : "off";
+  }
+
+  const effectiveMode = device?.mode || state.control.mode;
+
   $("soil-value").textContent = soil === null ? "—" : Math.round(soil);
   $("soil-raw").textContent = soilRaw === null ? "—" : Math.round(soilRaw);
   $("temperature-value").textContent = temperature === null ? "—" : temperature.toFixed(1);
   $("humidity-value").textContent = humidity === null ? "—" : Math.round(humidity);
   $("wifi-rssi").textContent = rssi === null ? "—" : `${Math.round(rssi)} dBm`;
   $("uptime").textContent = formatUptime(device?.uptime);
-  $("current-mode").textContent = device?.mode === "manual" ? "manual" : device?.mode === "auto" ? "otomatis" : "—";
+  $("current-mode").textContent = effectiveMode === "manual" ? "manual" : effectiveMode === "auto" ? "otomatis" : "—";
 
   const safeSoil = Math.max(0, Math.min(100, soil ?? 0));
   $("soil-progress-bar").style.width = `${safeSoil}%`;
   $("soil-progress").setAttribute("aria-valuenow", String(Math.round(safeSoil)));
   $("soil-progress").setAttribute("aria-valuetext", soil === null ? "Data tidak tersedia" : `${Math.round(safeSoil)} persen`);
-  $("soil-condition").textContent = soil === null ? "—" : soil <= 45 ? "Perlu air" : soil >= 65 ? "Cukup air" : "Stabil";
+  $("soil-condition").textContent = soil === null ? "—" : soil <= 30 ? "Perlu air" : soil >= 55 ? "Cukup air" : "Stabil";
 
   $("pump-value").textContent = device ? (pump ? "ON" : "OFF") : "—";
   $("pump-indicator").textContent = device ? (pump ? "Menyala" : "Berhenti") : "Menunggu";
@@ -125,22 +154,59 @@ function renderOnlineStatus() {
   elements.deviceStatusText.textContent = online ? "ESP Online" : hasTimestamp ? "ESP Offline" : "Menghubungkan";
   elements.lastUpdate.textContent = hasTimestamp
     ? `Diperbarui ${formatRelativeTime(state.device.lastUpdate)}`
-    : "Menunggu data pertama dari ESP32…";
+    : "Menunggu data MQTT dari ESP32…";
   if (hasTimestamp) elements.lastUpdate.title = fullDateTime.format(new Date(state.device.lastUpdate));
 }
 
 function handleDeviceData(data) {
-  state.device = data && typeof data === "object" ? data : null;
+  if (!data || typeof data !== "object") return;
+  const now = Date.now();
+  state.device = {
+    ...data,
+    lastUpdate: data.lastUpdate || now,
+  };
+
+  // Sinkronkan tombol dengan status fisik aktual dari ESP32 (jeda 3 detik setelah klik tombol)
+  if (now - state.lastCommandSentMs > 3000) {
+    if (data.mode === "auto" || data.mode === "manual") {
+      state.control.mode = data.mode;
+    }
+    if (typeof data.pump === "boolean") {
+      state.control.pumpCommand = data.pump ? "on" : "off";
+    }
+  }
+
+  // Tambahkan ke grafik riwayat tiap 60 detik
+  if (now - state.lastHistorySavedMs >= 10000 || state.history.length === 0) {
+    state.lastHistorySavedMs = now;
+    const entry = {
+      timestamp: now,
+      soil: finiteNumber(data.soil),
+      soilRaw: finiteNumber(data.soilRaw),
+      temperature: finiteNumber(data.temperature),
+      humidity: finiteNumber(data.humidity),
+      pump: Boolean(data.pump),
+      mode: data.mode || "auto",
+    };
+    state.history.push(entry);
+    state.history = state.history.slice(-appConfig.historyLimit);
+    saveLocalHistory();
+    renderChart();
+  }
+
   renderDevice();
 }
 
 function handleHistoryData(data) {
   const entries = data && typeof data === "object" ? Object.values(data) : [];
-  state.history = entries
+  const merged = [...entries, ...state.history]
     .filter((entry) => entry && Number.isFinite(entry.timestamp))
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(-appConfig.historyLimit);
-  renderChart();
+    .sort((a, b) => a.timestamp - b.timestamp);
+  if (merged.length > 0) {
+    state.history = merged.slice(-appConfig.historyLimit);
+    saveLocalHistory();
+    renderChart();
+  }
 }
 
 function filteredHistory() {
@@ -176,7 +242,7 @@ function renderChart() {
   if (points.length === 0) {
     elements.chartMessage.textContent = state.history.length
       ? "Tidak ada data pada rentang waktu ini."
-      : "Belum ada riwayat. ESP32 menambahkan data setiap menit.";
+      : "Belum ada riwayat. Data grafik akan bertambah otomatis saat ESP32 aktif.";
     elements.chartMessage.hidden = false;
     return;
   }
@@ -292,12 +358,12 @@ function renderControl() {
   const manual = state.control.mode === "manual";
   const online = isDeviceOnline();
   const pending = state.pendingCommand;
+  const pumpActive = state.control.pumpCommand === "on";
 
   elements.modeAuto.disabled = !allowed || pending;
   elements.modeManual.disabled = !allowed || pending;
-  // ON sengaja ditolak saat ESP offline agar perintah basi tidak dijalankan nanti.
-  elements.pumpOn.disabled = !allowed || pending || !manual || !online || state.control.pumpCommand === "on";
-  elements.pumpOff.disabled = !allowed || pending || !manual || state.control.pumpCommand === "off";
+  elements.pumpOn.disabled = !allowed || pending || !manual || !online || pumpActive;
+  elements.pumpOff.disabled = !allowed || pending || !manual || !pumpActive;
 
   for (const [button, mode] of [[elements.modeAuto, "auto"], [elements.modeManual, "manual"]]) {
     const active = state.control.mode === mode;
@@ -305,7 +371,7 @@ function renderControl() {
     button.setAttribute("aria-pressed", String(active));
   }
 
-  elements.controlLock.textContent = state.demo ? "Simulasi" : state.user ? "Akses pemilik" : "🔒 Perlu login";
+  elements.controlLock.textContent = state.demo ? "Simulasi" : state.user ? "Akses pemilik (MQTT)" : "🔒 Perlu login";
 }
 
 function setControlFeedback(message, type = "") {
@@ -320,8 +386,8 @@ function updateAuthUi() {
   elements.authGate.hidden = !privateMode || Boolean(state.user);
   elements.dashboard.hidden = privateMode && !state.user;
 
-  if (state.demo) setControlFeedback("Mode demo aktif — perintah hanya simulasi di browser dan tidak menggerakkan pompa.");
-  else if (state.user) setControlFeedback(`Masuk sebagai ${state.user.email}. Perintah akan dikirim ke Firebase.`);
+  if (state.demo) setControlFeedback("Mode demo aktif — perintah hanya simulasi di browser.");
+  else if (state.user) setControlFeedback(`Masuk sebagai ${state.user.email}. Kontrol real-time via MQTT siap.`);
   else setControlFeedback("Masuk sebagai pemilik untuk membuka kontrol.");
   renderControl();
 }
@@ -376,35 +442,55 @@ async function requestPump(command) {
 async function sendCommand(desired, label) {
   if (state.pendingCommand) return;
   state.pendingCommand = true;
+  const previousControl = { ...state.control };
+
+  state.control = { ...desired };
+  state.controlLoaded = true;
+  if (state.device) {
+    state.device.mode = desired.mode;
+    if (desired.mode === "manual") {
+      state.device.pump = desired.pumpCommand === "on";
+    }
+  }
   setControlFeedback(`Mengirim perintah ${label}…`);
-  renderControl();
+  renderDevice();
 
   try {
     if (state.demo) {
-      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
       state.demoControl = { ...desired };
-      state.control = { ...desired };
-      if (desired.mode === "manual" && desired.pumpCommand === "on") state.demoManualStartedAt = Date.now();
-      if (desired.pumpCommand === "off" || desired.mode === "auto") state.demoManualStartedAt = 0;
-      simulateDemoTick();
     } else {
-      if (!state.db || !state.firebase) throw new Error("Firebase belum siap. Coba beberapa saat lagi.");
-      const { ref, serverTimestamp, update } = state.firebase;
-      await update(ref(state.db, "control"), {
+      if (!state.mqttClient || !state.mqttConnected) {
+        throw new Error("Koneksi MQTT belum siap. Periksa internet Anda.");
+      }
+      const payload = JSON.stringify({
         mode: desired.mode,
         pumpCommand: desired.pumpCommand,
-        updatedAt: serverTimestamp(),
+        updatedAt: Date.now(),
       });
+      state.lastCommandSentMs = Date.now();
+      state.mqttClient.publish(TOPIC_CONTROL, payload, { qos: 0, retain: true });
+
+      // Simpan cadangan ke Firebase jika tersedia
+      if (state.db && state.firebase) {
+        const { ref, serverTimestamp, update } = state.firebase;
+        update(ref(state.db, "control"), {
+          mode: desired.mode,
+          pumpCommand: desired.pumpCommand,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
     }
-    setControlFeedback(`${label} berhasil dikirim. Menunggu status aktual dari ESP32.`, "success");
+    setControlFeedback(`${label} berhasil dikirim secara instan via MQTT.`, "success");
     showToast(`Perintah ${label} terkirim.`);
   } catch (error) {
+    state.control = previousControl;
     const message = friendlyError(error);
     setControlFeedback(message, "error");
     showToast(message, "error");
   } finally {
     state.pendingCommand = false;
-    renderControl();
+    renderDevice();
   }
 }
 
@@ -421,6 +507,46 @@ function friendlyError(error) {
   return messages[code] || (code.includes("permission") ? messages.PERMISSION_DENIED : error?.message || "Terjadi kesalahan. Silakan coba lagi.");
 }
 
+async function startMqtt() {
+  const mqttModule = await import("https://unpkg.com/mqtt@5.10.1/dist/mqtt.esm.js");
+  const connectFn = mqttModule.default?.connect || mqttModule.connect;
+
+  const client = connectFn(MQTT_WS_URL, {
+    clientId: "web-aguscuy-" + Math.random().toString(16).substring(2, 10),
+    clean: true,
+    reconnectPeriod: 2000,
+  });
+
+  state.mqttClient = client;
+
+  client.on("connect", () => {
+    state.mqttConnected = true;
+    client.subscribe([TOPIC_DEVICE, TOPIC_CONTROL]);
+  });
+
+  client.on("close", () => {
+    state.mqttConnected = false;
+  });
+
+  client.on("message", (topic, message) => {
+    try {
+      const data = JSON.parse(message.toString());
+      if (topic === TOPIC_DEVICE) {
+        handleDeviceData(data);
+      } else if (topic === TOPIC_CONTROL) {
+        state.controlLoaded = true;
+        state.control = {
+          mode: data?.mode === "manual" ? "manual" : "auto",
+          pumpCommand: data?.pumpCommand === "on" ? "on" : "off",
+        };
+        renderDevice();
+      }
+    } catch (err) {
+      console.error("Gagal membaca pesan MQTT:", err);
+    }
+  });
+}
+
 async function loadFirebase() {
   const base = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}`;
   const [appModule, authModule, databaseModule] = await Promise.all([
@@ -434,92 +560,21 @@ async function loadFirebase() {
   state.db = databaseModule.getDatabase(app);
   state.firebase = { ...appModule, ...authModule, ...databaseModule };
 
+  // Muat riwayat awal dari Firebase jika ada
+  const { ref, onValue, query, orderByKey, limitToLast } = state.firebase;
+  const historyQuery = query(ref(state.db, "history"), orderByKey(), limitToLast(appConfig.historyLimit));
+  onValue(historyQuery, (snapshot) => handleHistoryData(snapshot.val()), () => {});
+
   authModule.onAuthStateChanged(state.auth, (user) => {
     state.user = user;
     updateAuthUi();
-    if (user) {
-      startMonitoring();
-      startControlListener();
-    } else {
-      stopControlListener();
-      if (appConfig.requireAuthForMonitoring) stopMonitoring();
-      startMonitoring();
-    }
   });
-}
-
-function startMonitoring() {
-  if (state.monitoringStarted || state.demo || !state.db || !state.firebase) return;
-  if (appConfig.requireAuthForMonitoring && !state.user) return;
-  state.monitoringStarted = true;
-  const { ref, onValue, query, orderByKey, limitToLast } = state.firebase;
-
-  const deviceUnsubscribe = onValue(
-    ref(state.db, "device"),
-    (snapshot) => handleDeviceData(snapshot.val()),
-    (error) => {
-      showToast(friendlyError(error), "error");
-      elements.lastUpdate.textContent = "Data tidak dapat dibaca. Periksa konfigurasi dan rules.";
-    },
-  );
-
-  const historyQuery = query(
-    ref(state.db, "history"),
-    orderByKey(),
-    limitToLast(appConfig.historyLimit),
-  );
-  const historyUnsubscribe = onValue(
-    historyQuery,
-    (snapshot) => handleHistoryData(snapshot.val()),
-    (error) => {
-      showToast(friendlyError(error), "error");
-      elements.chartMessage.textContent = "Riwayat tidak dapat dibaca. Periksa Database Rules.";
-      elements.chartMessage.hidden = false;
-    },
-  );
-  state.monitoringUnsubscribers = [deviceUnsubscribe, historyUnsubscribe];
-}
-
-function stopMonitoring() {
-  for (const unsubscribe of state.monitoringUnsubscribers) unsubscribe();
-  state.monitoringUnsubscribers = [];
-  state.monitoringStarted = false;
-  if (appConfig.requireAuthForMonitoring) {
-    state.device = null;
-    state.history = [];
-    renderDevice();
-    renderChart();
-  }
-}
-
-function startControlListener() {
-  if (state.controlUnsubscribe || !state.user || state.demo) return;
-  const { ref, onValue } = state.firebase;
-  state.controlUnsubscribe = onValue(
-    ref(state.db, "control"),
-    (snapshot) => {
-      const value = snapshot.val();
-      state.control = {
-        mode: value?.mode === "manual" ? "manual" : "auto",
-        pumpCommand: value?.pumpCommand === "on" ? "on" : "off",
-      };
-      renderControl();
-    },
-    (error) => setControlFeedback(friendlyError(error), "error"),
-  );
-}
-
-function stopControlListener() {
-  if (state.controlUnsubscribe) state.controlUnsubscribe();
-  state.controlUnsubscribe = null;
-  state.control = { mode: "auto", pumpCommand: "off" };
-  renderControl();
 }
 
 function openLogin() {
   if (state.demo) return;
   if (!state.auth) {
-    showToast("Firebase masih dimuat. Coba lagi sesaat.", "error");
+    showToast("Sistem login masih dimuat. Coba lagi sesaat.", "error");
     return;
   }
   elements.authError.hidden = true;
@@ -548,95 +603,12 @@ async function handleLogin(event) {
   }
 }
 
-function generateDemoHistory() {
-  const now = Date.now();
-  const history = {};
-  for (let index = 0; index < 180; index += 1) {
-    const timestamp = now - (179 - index) * 60 * 1000;
-    const soil = 52 + Math.sin(index / 15) * 14 + Math.cos(index / 7) * 2;
-    history[`demo-${String(index).padStart(4, "0")}`] = {
-      timestamp,
-      soil: Math.round(soil * 10) / 10,
-      soilRaw: Math.round(3200 - (soil / 100) * 1700),
-      temperature: Math.round((27 + Math.sin(index / 25) * 3) * 10) / 10,
-      humidity: Math.round((70 + Math.cos(index / 20) * 9) * 10) / 10,
-      pump: soil <= 45,
-      mode: "auto",
-    };
-  }
-  handleHistoryData(history);
-}
-
-let demoSoil = 48;
-let demoPump = false;
-function simulateDemoTick() {
-  if (state.demoControl.mode === "auto") {
-    if (demoSoil <= 45) demoPump = true;
-    else if (demoSoil >= 65) demoPump = false;
-  } else {
-    if (state.demoManualStartedAt && Date.now() - state.demoManualStartedAt >= 10 * 60 * 1000) {
-      state.demoControl.pumpCommand = "off";
-      state.control.pumpCommand = "off";
-      state.demoManualStartedAt = 0;
-      showToast("Fail-safe demo: pompa manual dimatikan setelah 10 menit.");
-    }
-    demoPump = state.demoControl.pumpCommand === "on";
-  }
-
-  demoSoil += (demoPump ? 0.7 : -0.22) + (Math.random() - 0.5) * 0.3;
-  demoSoil = Math.max(35, Math.min(75, demoSoil));
-  const now = Date.now();
-  handleDeviceData({
-    soil: Math.round(demoSoil * 10) / 10,
-    soilRaw: Math.round(3200 - (demoSoil / 100) * 1700),
-    temperature: Math.round((27.5 + Math.sin(now / 90000) * 2) * 10) / 10,
-    humidity: Math.round(72 + Math.cos(now / 120000) * 5),
-    pump: demoPump,
-    mode: state.demoControl.mode,
-    wifiRssi: -48 + Math.round(Math.random() * 5),
-    uptime: Math.floor(now / 1000) % 86400,
-    lastUpdate: now,
-  });
-
-  // Riwayat demo dipercepat agar grafik terlihat hidup; firmware asli tetap 1 menit.
-  if (now - state.demoHistoryTimer >= 5000) {
-    state.demoHistoryTimer = now;
-    state.history.push({
-      timestamp: now,
-      soil: Math.round(demoSoil * 10) / 10,
-      soilRaw: Math.round(3200 - (demoSoil / 100) * 1700),
-      temperature: Math.round((27.5 + Math.sin(now / 90000) * 2) * 10) / 10,
-      humidity: Math.round(72 + Math.cos(now / 120000) * 5),
-      pump: demoPump,
-      mode: state.demoControl.mode,
-    });
-    state.history = state.history.slice(-appConfig.historyLimit);
-    renderChart();
-  }
-}
-
-function startDemo() {
-  state.demo = true;
-  state.control = { ...state.demoControl };
-  elements.demoBadge.hidden = false;
-  elements.authHeaderButton.hidden = true;
-  elements.authGate.hidden = true;
-  elements.dashboard.hidden = false;
-  generateDemoHistory();
-  simulateDemoTick();
-  updateAuthUi();
-  window.setInterval(simulateDemoTick, 2000);
-  showToast("Mode demo aktif: data dummy, tanpa menggerakkan perangkat.");
-}
-
 function bindEvents() {
   elements.authHeaderButton.addEventListener("click", async () => {
     if (state.user && state.firebase) {
       try {
         await state.firebase.signOut(state.auth);
-        showToast(appConfig.requireAuthForMonitoring
-          ? "Anda telah keluar. Masuk kembali untuk membuka monitoring."
-          : "Anda telah keluar. Monitoring publik tetap tersedia.");
+        showToast("Anda telah keluar.");
       } catch (error) {
         showToast(friendlyError(error), "error");
       }
@@ -677,36 +649,15 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  loadLocalHistory();
   renderDevice();
   renderChart();
   window.setInterval(renderOnlineStatus, 1000);
 
-  const shouldDemo = appConfig.demoMode === "always" ||
-    (appConfig.demoMode === "auto" && !isFirebaseConfigured());
-  if (shouldDemo) {
-    startDemo();
-    return;
-  }
+  startMqtt().catch((err) => console.error("MQTT gagal dimuat:", err));
 
-  if (!isFirebaseConfigured()) {
-    elements.lastUpdate.textContent = "Firebase belum dikonfigurasi. Isi web/config.js atau aktifkan mode demo.";
-    elements.chartMessage.textContent = "Firebase belum dikonfigurasi.";
-    elements.chartMessage.hidden = false;
-    elements.authHeaderButton.disabled = true;
-    return;
-  }
-
-  if (appConfig.requireAuthForMonitoring) {
-    elements.dashboard.hidden = true;
-    elements.authGate.hidden = false;
-  }
-
-  try {
-    await loadFirebase();
-  } catch (error) {
-    elements.lastUpdate.textContent = "Firebase gagal dimuat. Periksa internet dan konfigurasi.";
-    showToast(friendlyError(error), "error");
-    console.error("Gagal menginisialisasi Firebase:", error);
+  if (isFirebaseConfigured()) {
+    loadFirebase().catch((err) => console.error("Firebase gagal dimuat:", err));
   }
 }
 

@@ -5,7 +5,7 @@
 
     "device": {
       ".read": true,
-      ".write": "auth != null && auth.uid === 'GANTI_UID_PERANGKAT'",
+      ".write": "auth != null && auth.uid === 'rk4iy2s1XvhAAhwBtxMP7F21bVw1'",
       ".validate": "newData.hasChildren(['soil', 'soilRaw', 'pump', 'mode', 'wifiRssi', 'uptime', 'lastUpdate'])",
       "soil": {
         ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
@@ -42,7 +42,7 @@
     "history": {
       ".read": true,
       "$entry": {
-        ".write": "auth != null && auth.uid === 'GANTI_UID_PERANGKAT' && ((!data.exists() && newData.exists()) || (data.exists() && !newData.exists()))",
+        ".write": "auth != null && auth.uid === 'rk4iy2s1XvhAAhwBtxMP7F21bVw1' && ((!data.exists() && newData.exists()) || (data.exists() && !newData.exists()))",
         ".validate": "newData.hasChildren(['soil', 'soilRaw', 'pump', 'mode', 'timestamp'])",
         "soil": {
           ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100"
@@ -72,18 +72,18 @@
     },
 
     "control": {
-      ".read": "auth != null && (auth.uid === 'GANTI_UID_PEMILIK' || auth.uid === 'GANTI_UID_PERANGKAT')",
+      ".read": "auth != null && (auth.uid === 'pGmdx3FyqPfehUxzr8a0JnLd7h12' || auth.uid === 'rk4iy2s1XvhAAhwBtxMP7F21bVw1')",
       ".validate": "newData.hasChildren(['mode', 'pumpCommand', 'updatedAt'])",
       "mode": {
-        ".write": "auth != null && auth.uid === 'GANTI_UID_PEMILIK'",
+        ".write": "auth != null && auth.uid === 'pGmdx3FyqPfehUxzr8a0JnLd7h12'",
         ".validate": "newData.isString() && (newData.val() === 'auto' || newData.val() === 'manual')"
       },
       "pumpCommand": {
-        ".write": "auth != null && (auth.uid === 'GANTI_UID_PEMILIK' || (auth.uid === 'GANTI_UID_PERANGKAT' && data.val() === 'on' && newData.val() === 'off'))",
+        ".write": "auth != null && (auth.uid === 'pGmdx3FyqPfehUxzr8a0JnLd7h12' || (auth.uid === 'rk4iy2s1XvhAAhwBtxMP7F21bVw1' && data.val() === 'on' && newData.val() === 'off'))",
         ".validate": "newData.isString() && (newData.val() === 'on' || newData.val() === 'off')"
       },
       "updatedAt": {
-        ".write": "auth != null && auth.uid === 'GANTI_UID_PEMILIK'",
+        ".write": "auth != null && auth.uid === 'pGmdx3FyqPfehUxzr8a0JnLd7h12'",
         ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= now + 10000"
       },
       "$other": {

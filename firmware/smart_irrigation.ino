@@ -38,7 +38,7 @@ constexpr uint8_t RELAY_ACTIVE_LEVEL = LOW; // Relay aktif-LOW: OFF saat pin HIG
 
 constexpr int SOIL_DRY = 3200; // Ganti dengan rata-rata soilRaw saat tanah kering.
 constexpr int SOIL_WET = 1500; // Ganti dengan rata-rata soilRaw saat tanah basah.
-constexpr int SOIL_PUMP_ON = 45;
+constexpr int SOIL_PUMP_ON = 30;
 constexpr int SOIL_PUMP_OFF = 65;
 
 constexpr uint32_t SENSOR_INTERVAL_MS = 2000;
