@@ -136,7 +136,7 @@ function renderDevice() {
   $("soil-progress-bar").style.width = `${safeSoil}%`;
   $("soil-progress").setAttribute("aria-valuenow", String(Math.round(safeSoil)));
   $("soil-progress").setAttribute("aria-valuetext", soil === null ? "Data tidak tersedia" : `${Math.round(safeSoil)} persen`);
-  $("soil-condition").textContent = soil === null ? "—" : soil <= 30 ? "Perlu air" : soil >= 55 ? "Cukup air" : "Stabil";
+  $("soil-condition").textContent = soil === null ? "—" : soil <= 30 ? "Perlu air" : soil >= 40 ? "Cukup air" : "Stabil";
 
   $("pump-value").textContent = device ? (pump ? "ON" : "OFF") : "—";
   $("pump-indicator").textContent = device ? (pump ? "Menyala" : "Berhenti") : "Menunggu";
